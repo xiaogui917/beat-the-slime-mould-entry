@@ -183,6 +183,21 @@ class Opt:
                 if ei is not None and not self.active[ei]:
                     self.active[ei]=True; self.cover[self.edge_cells[ei]]+=1
                 cur=pr
+    def clean_loose(self):
+        adj=[[] for _ in range(self.n)]
+        for ei in np.where(self.active)[0]:
+            a,b=self.edges[ei]; adj[a].append(b); adj[b].append(a)
+        seen={0}; stack=[0]
+        while stack:
+            u=stack.pop()
+            for v in adj[u]:
+                if v not in seen: seen.add(v); stack.append(v)
+        changed=False
+        for ei in np.where(self.active)[0]:
+            a,b=self.edges[ei]
+            if a not in seen or b not in seen:
+                self.active[ei]=False; self.cover[self.edge_cells[ei]]-=1; changed=True
+        return changed
     def add_phase(self,batch=4,verbose=True):
         L,cov,det,cut,F,D=self.state()
         if verbose: print(f" add start L{L:.0f} cov{cov:.3f} det{det:.3f} cutkm{cut:.1f} F{F:.0f} active{self.active.sum()}",flush=True)
@@ -245,8 +260,13 @@ class Opt:
                 imp=imp/eu_full[:,:,None]
                 det_red[chunk]=imp[self.iu[0],self.iu[1],:].sum(axis=0)/self.npairs
             # delta F approx exact for single add (cov/det/cut exact individually)
+            active_nodes=set()
+            for ei in np.where(self.active)[0]:
+                active_nodes.add(int(self.edges[ei,0])); active_nodes.add(int(self.edges[ei,1]))
             best=[]
             for ei in inactive:
+                if int(self.edges[ei,0]) not in active_nodes and int(self.edges[ei,1]) not in active_nodes:
+                    continue
                 # skip edges to isolated node with no cov gain and no det/cut benefit: delta=len>0 anyway
                 cov2=cov+gains[ei]; det2=det-det_red[ei]
                 cr=cut_reduction(int(self.edges[ei,0]),int(self.edges[ei,1]))
@@ -313,8 +333,15 @@ class Opt:
                 excess=max(0.0,(alt[ei] if np.isfinite(alt[ei]) else self.lens[ei]+6.0)-self.lens[ei])
                 approx[ei]=-self.lens[ei]+marg_cov*uniq+marg_det*W[ei]*excess*0.7
             cand=sorted(act_idx,key=lambda ei:approx[ei])[:topk]
+            bridges_now, *_ = self.bridges_cut()
+            bridge_set=set(bridges_now)
+            degree=np.zeros(self.n,int)
+            for ei in act_idx:
+                degree[self.edges[ei,0]]+=1; degree[self.edges[ei,1]]+=1
             scored=[]
             for ei in cand:
+                if ei in bridge_set and degree[self.edges[ei,0]]>1 and degree[self.edges[ei,1]]>1:
+                    continue
                 cells=self.edge_cells[ei]
                 uniq=float(self.pop[cells[self.cover[cells]==1]].sum()/self.total) if len(cells) else 0.0
                 act2=self.active.copy(); act2[ei]=False
@@ -329,6 +356,7 @@ class Opt:
             if not scored or scored[0][0]>=-0.05:
                 if verbose: print(f" prune stop round{rnd} best{scored[0][0] if scored else None} L{L:.0f} cov{cov:.3f} det{det:.3f} cutkm{cut:.1f} F{F:.0f} active{self.active.sum()}",flush=True)
                 break
+            saved_active=self.active.copy(); saved_cover=self.cover.copy(); F_before=F
             applied=0; used=set()
             for dF,ei in scored:
                 if dF>=-0.05 or applied>=batch: break
@@ -338,26 +366,38 @@ class Opt:
                 used.add(a); used.add(b); applied+=1
             if applied==0:
                 ei=scored[0][1]; self.active[ei]=False; self.cover[self.edge_cells[ei]]-=1
+            self.clean_loose()
             L,cov,det,cut,F,D=self.state()
+            if F>F_before+0.05:
+                # batch interaction hurt: roll back, apply only the best single removal
+                self.active=saved_active; self.cover=saved_cover
+                ei=scored[0][1]
+                self.active[ei]=False; self.cover[self.edge_cells[ei]]-=1
+                self.clean_loose()
+                L,cov,det,cut,F,D=self.state()
+                if F>F_before+0.05:
+                    self.active=saved_active; self.cover=saved_cover
+                    L,cov,det,cut,F,D=self.state()
+                    break
             if verbose and rnd%10==0:
                 print(f" prune round{rnd} L{L:.0f} cov{cov:.3f} det{det:.3f} cutkm{cut:.1f} F{F:.0f} active{self.active.sum()}",flush=True)
         return L,cov,det,cut,F
 
 
-DEFAULT = dict(Pc=325, Pc2=40000, Ct=0.755, Pd_low=60, Pd=3000, Pd2=20000,
-               Dt=1.27, Pcut=2.5, Pcut2=0.1, cut_free=10.0, Pc_skel=400)
+DEFAULT = dict(Pc=275, Pc2=40000, Ct=0.745, Pd_low=40, Pd=3000, Pd2=20000,
+               Dt=1.30, Pcut=2.0, Pcut2=0.08, cut_free=12.0, Pc_skel=400)
 
 def selection_score(L, cov, det, cut_km):
     cut_share = cut_km / max(L, 1.0)
-    return (L + 4000.0 * max(0.0, 0.752 - cov)
-            + 900.0 * max(0.0, det - 1.33)
-            + 700.0 * max(0.0, cut_share - 0.045))
+    return (L + 4000.0 * max(0.0, 0.745 - cov)
+            + 900.0 * max(0.0, det - 1.34)
+            + 700.0 * max(0.0, cut_share - 0.05))
 
 def solve(people, peaks):
     best = None
     for spacing in (2.0, 2.2):
         nodes, edges = build(people, peaks, spacing=spacing)
-        for pc in (275.0, 325.0, 375.0):
+        for pc in (225.0, 275.0, 325.0):
             for pc_skel in (300.0, 600.0):
                 params = dict(DEFAULT, Pc=pc, Pc_skel=pc_skel)
                 opt = Opt(nodes, edges, people, peaks, params)
